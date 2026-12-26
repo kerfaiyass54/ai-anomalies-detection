@@ -1,35 +1,71 @@
-# Logstash configuration service
+# Logstash Configuration Service
 
-This service manages the Logstash file input and Elasticsearch output settings. It writes a generated pipeline into the shared `logstash/pipeline` directory; Logstash reloads it automatically.
+## Purpose
+Authenticated administrative API for reading and updating supported Logstash pipeline settings. It renders a Logstash configuration file, persists settings in a shared directory, checks Logstash reload statistics, and restores the previous configuration if a reload fails or is not confirmed.
 
-## Setup
+The generated pipeline currently supports a file input and Elasticsearch output. Logstash writes to Elasticsearch; this service does not directly stream logs into the anomaly detector.
 
-1. Copy `.env.example` to `.env` if you have not already.
-2. Set `LOGSTASH_CONFIG_TOKEN` to a long random value.
-3. Set `CONTAINER_LOGS_HOST_PATH` to the host directory containing the logs. The service exposes it inside Logstash as `/var/log/containers`.
-4. Start the services with `docker compose up -d --build logstash-management elasticsearch-logs`.
+## Technology stack
+| Technology | Responsibility |
+| --- | --- |
+| Python | Configuration orchestration |
+| FastAPI and Uvicorn | Administrative REST API |
+| Pydantic | Validation of supported settings |
+| HTTPX | Calls Logstash Node Stats API to check reload status |
+| Logstash | Executes generated pipeline |
+| Elasticsearch | Destination for processed log events |
 
-The API is available at `http://localhost:8002`. Send the configured token as a bearer token. For example:
+Dependencies are in requirements.txt.
 
-```http
-GET /api/v1/logstash/config
-Authorization: Bearer <LOGSTASH_CONFIG_TOKEN>
-```
+## Files and responsibilities
+| Path | Responsibility |
+| --- | --- |
+| main.py | FastAPI app, CORS configuration, and router registration |
+| requirements.txt and Dockerfile | Dependencies and container image |
+| security.py | Bearer-token authentication using constant-time token comparison |
+| apis/configuration.py | Protected GET and PUT endpoints |
+| schemas/configuration.py | Request and response validation |
+| services/configuration/default_configuration.py | Default settings and pipeline rendering |
+| services/configuration/configuration_files.py | Reads/writes settings and pipeline files using atomic replacement |
+| services/configuration/get_configuration.py | Builds configuration response |
+| services/configuration/apply_configuration.py | Applies settings, waits for reload, and rolls back on failure |
+| services/configuration/logstash_reload_status.py | Reads reload success/failure counters |
+| errors.py | Configuration service exceptions |
 
-Update settings with `PUT /api/v1/logstash/config`:
+## API reference
+Documented Compose port: 8002. Both endpoints require an HTTP Bearer token matching LOGSTASH_CONFIG_TOKEN.
 
-```json
-{
-  "settings": {
-    "input_path": "/var/log/containers/*.log",
-    "start_position": "beginning",
-    "elasticsearch_index": "logs"
-  }
-}
-```
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | /api/v1/logstash/config | Read current settings and generated pipeline text |
+| PUT | /api/v1/logstash/config | Validate and apply settings, then confirm Logstash reload |
 
-Supported settings are intentionally limited to a file pattern under `/var/log/containers`, `beginning` or `end` as the start position, and a valid lowercase Elasticsearch index name. Send `{"settings": null}` to restore the default settings. The API reports a failed reload and restores the previous settings if Logstash does not accept the generated pipeline.
+Example:
+    curl -H "Authorization: Bearer $LOGSTASH_CONFIG_TOKEN" http://localhost:8002/api/v1/logstash/config
 
-## Access
+Update request body:
+    {"settings":{"input_path":"/var/log/containers/*.log","start_position":"beginning","elasticsearch_index":"logs"}}
 
-The API port is bound to localhost by Compose and requires the bearer token. Keep the token private and expose the service only through a trusted administrative path.
+Send {"settings": null} to request default settings. A missing or invalid token returns HTTP 401. If LOGSTASH_CONFIG_TOKEN is unset, the API returns HTTP 503 rather than allowing unauthenticated access.
+
+## Configuration
+| Variable | Purpose | Default / notes |
+| --- | --- | --- |
+| LOGSTASH_CONFIG_TOKEN | Required admin bearer token | No default; configure a strong secret |
+| LOGSTASH_CONFIG_DIRECTORY | Shared directory containing generated settings and pipeline | /pipeline |
+| LOGSTASH_API_URL | Logstash Node Stats API base URL | http://logstash:9600 |
+
+The settings model controls the input file path, start position (beginning or end), and Elasticsearch index name. The generated output currently targets http://elasticsearch:9200. Ensure the input path is mounted and readable by Logstash, and that the management container shares the pipeline directory with Logstash.
+
+## Apply and rollback behavior
+1. Validate submitted settings against the Pydantic schema.
+2. Render the supported pipeline configuration.
+3. Save user-settings.json and logstash.conf with atomic file replacement.
+4. Poll Logstash reload statistics for up to 12 seconds.
+5. Return success when the reload success counter increases. On failure or timeout, restore the previous settings and return an error.
+
+## Run and operate
+Containerized startup documented by the project README:
+    docker compose up -d --build logstash-management elasticsearch-logs
+
+API docs: http://localhost:8002/docs. Keep the token in a secret store or local .env excluded from version control. Restrict this API to administrators because it changes the log ingestion pipeline.
